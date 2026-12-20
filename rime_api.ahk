@@ -16,6 +16,8 @@
  *
  */
 
+#Include rime_callbacks.ahk
+
 global A_BitsPerByte := 8
 global A_IntSize := 4
 global A_IntPaddingSize := A_PtrSize - A_IntSize
@@ -212,7 +214,8 @@ class RimeApiStruct extends RimeVersionedStruct {
      * @returns `True` if API available, `False` if not
      */
     api_available(func) {
-        return this.has_member(func) and !!this.%func%
+        local offset := func . "_offset"
+        return this.has_member(func) && !!this.fp(%Type(this)%.%offset%)
     }
 }
 
@@ -640,6 +643,13 @@ class RimeStringSlice extends RimeStruct {
     }
 } ; RimeStringSlice
 
+class RimeLogLevel {
+    static INFO := 0
+    static WARNING := 1
+    static ERROR := 2
+    static FATAL := 3
+}
+
 ; Just a template struct
 ; Check out the actual example RimeLeversApi
 ; RimeCustomApi
@@ -717,7 +727,8 @@ class RimeApi extends RimeApiStruct {
 
     ; Keep the DLL loaded until process exit so every RimeApi instance shares one module reference.
     static rimeDll := 0
-    static notification_callback := 0
+    static notification_callback => RimeCallbackBridge.slots[1]
+    static log_callback => RimeCallbackBridge.slots[2]
     static min_version := "1.8.5"
     static data_size_offset := 0
     static setup_offset := RimeApi.data_size_offset + A_IntSize + A_IntPaddingSize
@@ -820,46 +831,28 @@ class RimeApi extends RimeApiStruct {
     static highlight_candidate_offset := RimeApi.get_sync_dir_s_offset + A_PtrSize
     static highlight_candidate_on_current_page_offset := RimeApi.highlight_candidate_offset + A_PtrSize
     static change_page_offset := RimeApi.highlight_candidate_on_current_page_offset + A_PtrSize
-    ; > librime 1.17.0
+    ; librime 1.18.0
     static get_candidate_preview_offset := RimeApi.change_page_offset + A_PtrSize
     static free_candidate_preview_offset := RimeApi.get_candidate_preview_offset + A_PtrSize
-    static struct_size := RimeApi.free_candidate_preview_offset + A_PtrSize
+    ; librime 1.19.0
+    static set_log_handler_offset := RimeApi.free_candidate_preview_offset + A_PtrSize
+    static struct_size := RimeApi.set_log_handler_offset + A_PtrSize
 
     ; (RimeTraits) => void
     setup(traits) {
         DllCall(this.fp(RimeApi.setup_offset), "Ptr", traits, "CDecl")
     }
 
-    /**
-     * Set the notification handler
-     * 
-     * @param handler a function that takes four parameters (type in ahk / type in c):
-     * 
-     * `Ptr` / `void *`
-     * 
-     * pointer-sized integer / `RimeSessionId`
-     * 
-     * `Ptr` / `const char *`
-     * 
-     * `Ptr` / `const char *`
-     * @param context_object `Ptr` in ahk, `void *` in librime
-     */
-    set_notification_handler(handler, context_object) {
-        local callback := 0
-        try {
-            callback := CallbackCreate(handler, "C", 4)
-            DllCall(this.fp(RimeApi.set_notification_handler_offset),
-                "Ptr", callback, "Ptr", context_object, "CDecl")
-        } catch Error as err {
-            if callback {
-                CallbackFree(callback)
-            }
-            throw RimeError("Failed to set notification handler: " . err.Message)
-        }
-        if RimeApi.notification_callback {
-            CallbackFree(RimeApi.notification_callback)
-        }
-        RimeApi.notification_callback := callback
+    ; handler(context_object, session_id, type, value) receives borrowed UTF-8 pointers on the script thread.
+    ; Passing 0 unregisters the handler. Install before starting maintenance. Switching between
+    ; managed handlers is safe during maintenance and discards the previous handler's queued events.
+    set_notification_handler(handler, context_object := 0) {
+        return RimeCallbackBridge.Set(this, RimeCallbackBridge.NOTIFY, handler, context_object)
+    }
+
+    ; Native cdecl callback. The caller owns its lifetime and must support calls from arbitrary threads.
+    set_notification_handler_raw(callback_ptr, context_object := 0) {
+        return RimeCallbackBridge.Set(this, RimeCallbackBridge.NOTIFY, callback_ptr, context_object, true)
     }
 
     ; (RimeTraits) => void
@@ -869,10 +862,17 @@ class RimeApi extends RimeApiStruct {
 
     ; () => void
     finalize() {
+        if RimeCallbackBridge.depth {
+            throw RimeError("Cannot finalize librime from a callback.")
+        }
         DllCall(this.fp(RimeApi.finalize_offset), "CDecl")
+        ; librime joins its worker, but retains both native handlers across finalization.
+        RimeCallbackBridge.Drain()
+        if RimeApi.log_callback {
+            this.set_log_handler(0)
+        }
         if RimeApi.notification_callback {
-            CallbackFree(RimeApi.notification_callback)
-            RimeApi.notification_callback := 0
+            this.set_notification_handler(0)
         }
     }
 
@@ -889,6 +889,7 @@ class RimeApi extends RimeApiStruct {
     ; () => void
     join_maintenance_thread() {
         DllCall(this.fp(RimeApi.join_maintenance_thread_offset), "CDecl")
+        RimeCallbackBridge.Drain()
     }
 
     ; (RimeTraits) => void
@@ -1753,5 +1754,17 @@ class RimeApi extends RimeApiStruct {
             return 0
         }
         return DllCall(this.fp(RimeApi.free_candidate_preview_offset), "Ptr", preview, "CDecl Int")
+    }
+
+    ; handler(user_data, level, file, line, message) receives borrowed UTF-8 pointers on the script thread.
+    ; Pass 0 to restore the default logger. Both setters return false on DLLs without this API.
+    ; Like notifications, records from workers are delivered asynchronously or on join/finalize.
+    set_log_handler(handler, user_data := 0) {
+        return RimeCallbackBridge.Set(this, RimeCallbackBridge.LOG, handler, user_data)
+    }
+
+    ; Native cdecl callback, with the same ownership and threading rules as set_notification_handler_raw.
+    set_log_handler_raw(callback_ptr, user_data := 0) {
+        return RimeCallbackBridge.Set(this, RimeCallbackBridge.LOG, callback_ptr, user_data, true)
     }
 }

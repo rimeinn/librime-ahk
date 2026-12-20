@@ -204,7 +204,7 @@ ToggleLog(state, ctrl, *) {
     state.gui.Show("AutoSize")
 }
 
-OnMessage(context_object, session_id, message_type, message_value) {
+OnRimeNotification(context_object, session_id, message_type, message_value) {
     msg := StrGet(message_type, "UTF-8") . ": " . StrGet(message_value, "UTF-8")
     TrayTip(msg, "Session: " . session_id)
 }
@@ -275,7 +275,7 @@ main() {
     Main.Show("AutoSize")
     AppendLog(Main, "初始化中…")
     rime.setup(traits)
-    rime.set_notification_handler(OnMessage, 0)
+    rime.set_notification_handler(OnRimeNotification, 0)
     rime.initialize(0)
     if rime.start_maintenance(true) {
         rime.join_maintenance_thread()
@@ -295,4 +295,10 @@ main() {
     input.Focus()
 }
 
-main()
+try {
+    main()
+} catch as err {
+    FileAppend("Uncaught exception: " . err.Message . "`n  at " . err.File . ":" . err.Line
+        . "`nStack:`n" . err.Stack . "`n", "*")
+    ExitApp 1
+}
