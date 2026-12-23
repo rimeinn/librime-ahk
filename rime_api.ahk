@@ -212,7 +212,8 @@ class RimeApiStruct extends RimeVersionedStruct {
      * @returns `True` if API available, `False` if not
      */
     api_available(func) {
-        return this.has_member(func) and !!this.%func%
+        local offset := func . "_offset"
+        return this.has_member(func) && !!this.num_get(%Type(this)%.%offset%, "Ptr")
     }
 }
 
@@ -640,6 +641,13 @@ class RimeStringSlice extends RimeStruct {
     }
 } ; RimeStringSlice
 
+class RimeLogLevel {
+    static INFO := 0
+    static WARNING := 1
+    static ERROR := 2
+    static FATAL := 3
+}
+
 ; Just a template struct
 ; Check out the actual example RimeLeversApi
 ; RimeCustomApi
@@ -717,7 +725,8 @@ class RimeApi extends RimeApiStruct {
 
     ; Keep the DLL loaded until process exit so every RimeApi instance shares one module reference.
     static rimeDll := 0
-    static notification_callback := 0
+    static notification_callback => RimeCallbackBridge.slots[1]
+    static log_callback => RimeCallbackBridge.slots[2]
     static min_version := "1.8.5"
     static data_size_offset := 0
     static setup_offset := RimeApi.data_size_offset + A_IntSize + A_IntPaddingSize
@@ -820,46 +829,38 @@ class RimeApi extends RimeApiStruct {
     static highlight_candidate_offset := RimeApi.get_sync_dir_s_offset + A_PtrSize
     static highlight_candidate_on_current_page_offset := RimeApi.highlight_candidate_offset + A_PtrSize
     static change_page_offset := RimeApi.highlight_candidate_on_current_page_offset + A_PtrSize
-    ; > librime 1.17.0
+    ; librime 1.18.0
     static get_candidate_preview_offset := RimeApi.change_page_offset + A_PtrSize
     static free_candidate_preview_offset := RimeApi.get_candidate_preview_offset + A_PtrSize
-    static struct_size := RimeApi.free_candidate_preview_offset + A_PtrSize
+    ; librime 1.19.0
+    static set_log_handler_offset := RimeApi.free_candidate_preview_offset + A_PtrSize
+    static struct_size := RimeApi.set_log_handler_offset + A_PtrSize
+
+    fp(offset) {
+        ; Service::Notify holds a non-recursive mutex. Even selecting a candidate can
+        ; trigger another notification, so check before entering the engine.
+        if RimeCallbackBridge.depth && (RimeCallbackBridge.synchronous || RimeCallbackBridge.closing) {
+            RimeCallbackBridge.CheckQuery(offset)
+        }
+        return super.fp(offset)
+    }
 
     ; (RimeTraits) => void
     setup(traits) {
         DllCall(this.fp(RimeApi.setup_offset), "Ptr", traits, "CDecl")
     }
 
-    /**
-     * Set the notification handler
-     * 
-     * @param handler a function that takes four parameters (type in ahk / type in c):
-     * 
-     * `Ptr` / `void *`
-     * 
-     * pointer-sized integer / `RimeSessionId`
-     * 
-     * `Ptr` / `const char *`
-     * 
-     * `Ptr` / `const char *`
-     * @param context_object `Ptr` in ahk, `void *` in librime
-     */
-    set_notification_handler(handler, context_object) {
-        local callback := 0
-        try {
-            callback := CallbackCreate(handler, "C", 4)
-            DllCall(this.fp(RimeApi.set_notification_handler_offset),
-                "Ptr", callback, "Ptr", context_object, "CDecl")
-        } catch Error as err {
-            if callback {
-                CallbackFree(callback)
-            }
-            throw RimeError("Failed to set notification handler: " . err.Message)
-        }
-        if RimeApi.notification_callback {
-            CallbackFree(RimeApi.notification_callback)
-        }
-        RimeApi.notification_callback := callback
+    ; handler(context_object, session_id, type, value) receives borrowed UTF-8 pointers on the script thread.
+    ; Passing 0 unregisters the handler. Install before starting maintenance. Switching between
+    ; managed handlers is safe during maintenance and discards the previous handler's queued events.
+    set_notification_handler(handler, context_object := 0) {
+        return RimeCallbackBridge.Set(this, RimeCallbackBridge.NOTIFY, handler, context_object)
+    }
+
+    ; Native cdecl callback. The caller owns its lifetime and must support calls from arbitrary threads.
+    ; Do not wait for the script thread or call back into the engine from a raw handler.
+    set_notification_handler_raw(callback_ptr, context_object := 0) {
+        return RimeCallbackBridge.Set(this, RimeCallbackBridge.NOTIFY, callback_ptr, context_object, true)
     }
 
     ; (RimeTraits) => void
@@ -869,10 +870,25 @@ class RimeApi extends RimeApiStruct {
 
     ; () => void
     finalize() {
-        DllCall(this.fp(RimeApi.finalize_offset), "CDecl")
-        if RimeApi.notification_callback {
-            CallbackFree(RimeApi.notification_callback)
-            RimeApi.notification_callback := 0
+        RimeCallbackBridge.RequireIdle()
+        local prior := Critical("On")
+        RimeCallbackBridge.closing := true
+        try {
+            ; Queued handlers may read configuration. Native finalize destroys the registry.
+            DllCall(this.fp(RimeApi.join_maintenance_thread_offset), "CDecl")
+            RimeCallbackBridge.Drain()
+            if RimeApi.log_callback {
+                this.set_log_handler(0)
+            }
+            if RimeApi.notification_callback {
+                this.set_notification_handler(0)
+            }
+            DllCall(this.fp(RimeApi.finalize_offset), "CDecl")
+        } finally {
+            ; Do not turn a pending callback failure into an exception from an exit handler.
+            RimeCallbackBridge.ReportPending()
+            RimeCallbackBridge.closing := false
+            Critical(prior)
         }
     }
 
@@ -888,7 +904,15 @@ class RimeApi extends RimeApiStruct {
 
     ; () => void
     join_maintenance_thread() {
+        RimeCallbackBridge.RequireIdle()
         DllCall(this.fp(RimeApi.join_maintenance_thread_offset), "CDecl")
+        RimeCallbackBridge.Drain()
+        this.check_callback_error()
+    }
+
+    ; Rethrow the first pending handler exception outside native callbacks and message handlers.
+    check_callback_error() {
+        RimeCallbackBridge.ThrowPending()
     }
 
     ; (RimeTraits) => void
@@ -1753,5 +1777,363 @@ class RimeApi extends RimeApiStruct {
             return 0
         }
         return DllCall(this.fp(RimeApi.free_candidate_preview_offset), "Ptr", preview, "CDecl Int")
+    }
+
+    ; handler(user_data, level, file, line, message) receives borrowed UTF-8 pointers on the script thread.
+    ; Pass 0 to restore the default logger. Both setters return false on DLLs without this API.
+    ; Like notifications, records from workers are delivered asynchronously or on join/finalize.
+    set_log_handler(handler, user_data := 0) {
+        return RimeCallbackBridge.Set(this, RimeCallbackBridge.LOG, handler, user_data)
+    }
+
+    ; Native cdecl callback, with the same ownership and threading rules as set_notification_handler_raw.
+    ; A plugin may still hold a previous sink. Stop all producers before freeing its pointers.
+    set_log_handler_raw(callback_ptr, user_data := 0) {
+        return RimeCallbackBridge.Set(this, RimeCallbackBridge.LOG, callback_ptr, user_data, true)
+    }
+}
+
+; One bridge per process. Only the owner thread ever enters AutoHotkey. The native entry points
+; and their state outlive individual registrations because librime can retain an in-flight log sink.
+; Worker events share a 16 MiB FIFO. The owner pulls records and releases each after the handler returns.
+class RimeCallbackBridge {
+    static NOTIFY := 0
+    static LOG := 1
+    static BATCH_SIZE := 128
+    static slots := [0, 0]
+    static state := 0
+    static generation := 0
+    static depth := 0
+    static synchronous := false
+    static draining := false
+    static changing := false
+    static closing := false
+    static pending_error := 0
+
+    static RequireIdle() {
+        if this.depth || this.draining || this.changing || this.closing {
+            throw RimeError("Cannot join or finalize during a callback, handler change or shutdown.")
+        }
+    }
+
+    static CheckQuery(offset) {
+        ; Allow simple reads, including config access while delivering the last worker records.
+        switch offset {
+            case RimeApi.get_version_offset, RimeApi.is_maintenance_mode_offset, RimeApi.find_session_offset,
+                RimeApi.get_option_offset, RimeApi.get_property_offset, RimeApi.get_current_schema_offset,
+                RimeApi.get_status_offset, RimeApi.free_status_offset, RimeApi.get_input_offset,
+                RimeApi.get_caret_pos_offset:
+                return
+        }
+        if !this.synchronous {
+            switch offset {
+                case RimeApi.get_schema_list_offset, RimeApi.free_schema_list_offset, RimeApi.user_config_open_offset,
+                    RimeApi.config_get_item_offset, RimeApi.config_begin_list_offset, RimeApi.config_list_size_offset:
+                    return
+            }
+            if (offset >= RimeApi.schema_open_offset && offset <= RimeApi.config_get_cstring_offset)
+                || (offset >= RimeApi.config_begin_map_offset && offset <= RimeApi.config_end_offset) {
+                return
+            }
+        }
+        throw RimeError("Defer this librime operation until the callback has returned.")
+    }
+
+    static Set(api, kind, handler, context, raw := false) {
+        local logging := kind == this.LOG
+        if this.depth || this.draining || this.changing || (this.closing && handler) {
+            throw RimeError("Cannot change handlers during a callback or another handler change.")
+        }
+
+        ; Critical prevents normal thread interruptions, but a user-defined Ptr getter
+        ; can synchronously call back into Set, join or finalize on this same thread.
+        local prior := Critical("On")
+        this.changing := true
+        try {
+            if logging && !api.api_available("set_log_handler") {
+                return false
+            }
+            local previous := this.slots[kind + 1], next := 0
+            local was_managed := previous && !previous.raw
+            local managed := !raw && handler !== 0
+            local ptr, offset
+            if managed {
+                if !HasMethod(handler, "Call", logging ? 5 : 4) {
+                    throw TypeError("Invalid callback signature.")
+                }
+                ptr := IsObject(context) ? context.Ptr : context
+                if !(ptr is Integer) {
+                    throw TypeError("Expected a pointer or buffer for callback data.")
+                }
+                next := {raw: false, handler: handler, context: context}
+                if !this.state {
+                    this.Init()
+                }
+                handler := this.base_address + (logging ? this.code.logmsg : this.code.notify)
+                context := this.state
+            } else if handler {
+                next := {raw: true}
+            }
+
+            local change_native := !managed || !was_managed
+            if change_native && !this.closing && (!logging || raw || (previous && previous.raw)) {
+                if api.is_maintenance_mode() {
+                    throw Error("Join the maintenance thread before changing the native handler.")
+                }
+                ; User dictionary recovery calls StartWork(false). A maintenance check misses that
+                ; worker. Join it without running script handlers in the middle of a slot change.
+                DllCall(api.fp(RimeApi.join_maintenance_thread_offset), "CDecl")
+            }
+
+            local other := this.slots[2 - kind]
+            local toggle := managed != was_managed && (!other || other.raw)
+            if toggle && managed {
+                this.Watch(true)
+            }
+            try {
+                if change_native {
+                    offset := logging ? RimeApi.set_log_handler_offset : RimeApi.set_notification_handler_offset
+                    DllCall(api.fp(offset), "Ptr", handler, "Ptr", context, "CDecl")
+                }
+            } catch {
+                if toggle && managed {
+                    this.Watch(false)
+                }
+                throw
+            }
+            this.slots[kind + 1] := next
+            if managed || was_managed {
+                DllCall(this.base_address + this.code.change, "Ptr", this.state,
+                    "UPtr", kind, "UPtr", managed ? ++this.generation : 0, "CDecl")
+                if toggle && !managed {
+                    this.Watch(false)
+                    this.Drain()
+                }
+            }
+            return true
+        } catch Error as err {
+            throw RimeError("Failed to set Rime handler: " . err.Message)
+        } finally {
+            this.changing := false
+            Critical(prior)
+        }
+    }
+
+    static Watch(enable) {
+        if !enable {
+            SetTimer(this.wake, 0)
+        }
+        ; Old clients sometimes define their own four-argument OnMessage function.
+        local monitor := OnMessage
+        if !monitor.IsBuiltIn {
+            SetTimer(this.poll, enable ? 100 : 0)
+            return
+        }
+        ; AHK can ignore a posted message at positive thread priority. A window timer retries
+        ; without keeping an otherwise non-persistent script alive. Use our own unique timer ID.
+        if enable {
+            if !DllCall("User32\SetTimer", "Ptr", A_ScriptHwnd, "UPtr", this.base_address,
+                "UInt", 250, "Ptr", 0, "UPtr") {
+                throw OSError()
+            }
+        } else {
+            DllCall("User32\KillTimer", "Ptr", A_ScriptHwnd, "UPtr", this.base_address)
+        }
+        monitor(0x113, this.timer_handler, enable ? 1 : 0) ; WM_TIMER
+        monitor(this.message, this.wake, enable ? 1 : 0)
+    }
+
+    static Retry(timer_id, lparam, msg, hwnd) {
+        if hwnd == A_ScriptHwnd && timer_id == this.base_address && this.QueueCount() {
+            ; WM_TIMER can interrupt Critical. Schedule ordinary AHK work instead of
+            ; pulling records here. Repeated retries share the same one-shot timer.
+            SetTimer(this.wake, -1)
+        }
+    }
+
+    static Dispatch(kind, id, first, second, line, synchronous := true) {
+        ; Inline delivery shares the caller's AHK thread. Keep the native call critical,
+        ; but leave queued handlers interruptible when their caller was interruptible.
+        local prior := synchronous ? Critical("On") : A_IsCritical
+        local outer := this.synchronous
+        this.synchronous := synchronous
+        this.depth += 1
+        try {
+            local slot := this.slots[kind + 1]
+            if !slot || slot.raw {
+                return
+            }
+            ; A Buffer is held by the slot but its allocation can change between callbacks.
+            local ptr := IsObject(slot.context) ? slot.context.Ptr : slot.context
+            if kind == this.LOG {
+                slot.handler.Call(ptr, id, first, line, second)
+            } else {
+                slot.handler.Call(ptr, id, first, second)
+            }
+        } catch Any as err {
+            ; Never unwind through a native callback or abandon a queue on a handler error.
+            if !this.pending_error {
+                this.pending_error := {kind: kind, value: err}
+            }
+        } finally {
+            this.depth -= 1
+            this.synchronous := outer
+            if A_IsCritical != prior {
+                Critical(prior)
+            }
+        }
+    }
+
+    static ThrowPending() {
+        local pending := this.pending_error
+        if pending {
+            this.pending_error := 0
+            throw pending.value
+        }
+    }
+
+    static ReportPending() {
+        local pending := this.pending_error
+        if !pending {
+            return
+        }
+        this.pending_error := 0
+        local err := pending.value, kind := pending.kind == this.LOG ? "log" : "notification"
+        local detail := Type(err)
+        ; A handler can throw any value, even an object with throwing property getters.
+        try {
+            if err is Error {
+                detail := err.Message . "`n  at " . err.File . ":" . err.Line . "`nStack:`n" . err.Stack
+            } else if !IsObject(err) {
+                detail := String(err)
+            }
+        } catch Any {
+        }
+        local message := "Unhandled Rime " . kind . " callback error: " . detail . "`n"
+        ; GUI hosts may have no standard error handle. Neither sink may block cleanup.
+        try FileAppend(message, "**", "UTF-8")
+        try OutputDebug(message)
+    }
+
+    static QueueCount() {
+        return DllCall(this.base_address + this.code.count, "Ptr", this.state, "CDecl UPtr")
+    }
+
+    static Drain(limit := 0, *) {
+        if !this.state || this.depth || this.draining || (limit && this.changing) {
+            return
+        }
+        local remaining, event, pop := this.base_address + this.code.pop, release := this.base_address + this.code.release
+        this.draining := true
+        try {
+            ; Join and finalize consume the full snapshot. A wake yields after one batch.
+            remaining := this.QueueCount()
+            if limit {
+                remaining := Min(remaining, limit)
+            }
+            while remaining && (event := DllCall(pop, "Ptr", this.state, "UPtr*", &remaining, "CDecl Ptr")) {
+                try {
+                    ; Event in tools/callbacks.c: next, size, kind, generation, id, line, first, second.
+                    this.Dispatch(NumGet(event, 2 * A_PtrSize, "UPtr"), NumGet(event, 4 * A_PtrSize, "UPtr"),
+                        NumGet(event, 6 * A_PtrSize, "Ptr"), NumGet(event, 7 * A_PtrSize, "Ptr"),
+                        NumGet(event, 5 * A_PtrSize, "UPtr"), false)
+                } finally {
+                    DllCall(release, "Ptr", this.state, "Ptr", event, "CDecl")
+                }
+            }
+        } finally {
+            this.draining := false
+            if !this.closing && this.QueueCount() {
+                SetTimer(this.wake, -1)
+            }
+        }
+    }
+
+    static Init() {
+        local code := this.CodeBytes(), size := StrLen(code.data), old := 0
+        local base_address := DllCall("VirtualAlloc", "Ptr", 0, "UPtr", size, "UInt", 0x3000, "UInt", 4, "Ptr")
+        if !base_address {
+            throw OSError()
+        }
+        try {
+            if !DllCall("Crypt32\CryptStringToBinaryW", "Str", code.data, "UInt", 0, "UInt", 1,
+                "Ptr", base_address, "UInt*", &size, "Ptr", 0, "Ptr", 0)
+                || !DllCall("VirtualProtect", "Ptr", base_address, "UPtr", size, "UInt", 0x20, "UInt*", &old)
+                || !DllCall("FlushInstructionCache", "Ptr", -1, "Ptr", base_address, "UPtr", size) {
+                throw OSError()
+            }
+            this.message := DllCall("RegisterWindowMessageW", "Str", "librime-ahk.callbacks", "UInt")
+            if !this.message {
+                throw OSError()
+            }
+            ; A one-shot continuation must not replace the legacy client's recurring poll.
+            this.wake := this.Drain.Bind(this, this.BATCH_SIZE)
+            this.poll := this.Drain.Bind(this, this.BATCH_SIZE)
+            this.timer_handler := this.Retry.Bind(this)
+            ; Match Bridge in tools/callbacks.c. The last eight words are native queue state.
+            local state := Buffer(19 * A_PtrSize, 0)
+            local name, addr, module
+            for name in ["GetCurrentThreadId", "HeapAlloc", "HeapFree", "AcquireSRWLockExclusive",
+                "ReleaseSRWLockExclusive", "PostMessageW"] {
+                module := DllCall("GetModuleHandleW", "Str", name == "PostMessageW" ? "user32" : "kernel32", "Ptr")
+                addr := DllCall("GetProcAddress", "Ptr", module, "AStr", name, "Ptr")
+                if !addr {
+                    throw OSError()
+                }
+                NumPut("Ptr", addr, state, (A_Index - 1) * A_PtrSize)
+            }
+            ; Only a synchronous call on this OS thread enters the thunk. Reuse the active
+            ; script thread so a nested native callback cannot hit #MaxThreads either.
+            NumPut("Ptr", CallbackCreate(this.Dispatch.Bind(this), "CF", 5),
+                "Ptr", DllCall("GetProcessHeap", "Ptr"), "Ptr", A_ScriptHwnd,
+                "UPtr", this.message, "UPtr", DllCall("GetCurrentThreadId", "UInt"), state, 6 * A_PtrSize)
+            this.base_address := base_address
+            this.code := code
+            this.state := state
+        } catch {
+            DllCall("VirtualFree", "Ptr", base_address, "UPtr", 0, "UInt", 0x8000)
+            throw
+        }
+    }
+
+    static CodeBytes() {
+        ; BEGIN generated callbacks
+        if A_PtrSize == 8 {
+            return {notify: 0, logmsg: 432, change: 880, count: 944, pop: 992, release: 1152,
+                data: "QVdBVkFVQVRWV1VTSIPsKEyJz0yJw0mJ1kiJzv8RSYnyicBIOUZQdSZIg2QkIAAxyUyJ8kmJ2EmJ+UH/UjBIg8QoW11fXkFc"
+                . "QV1BXkFfw0mNclhIifFMidVB/1IYRTHkSIXbdAxCgDwjAE2NZCQBdfRIhf9Jiel0EEUx7UKAPC8ATY1tAXX16wNFMe1Jgf0A"
+                . "AAABD4f8AAAASYH8AAAAAQ+H7wAAAEmDeWAAD4TkAAAAT408LEmDx0BJi0FwTAH4SD0AAAABD4fJAAAASYtJODHSTYn4/1UI"
+                . "SYnpSIXAD4SxAAAASIMgAEyJeAhIg2AQAEmLSWBIiUgYTIlwIEiDYCgASInBSIPBQDHSSTnUdA5EigQTRIhEEEBI/8Lr7UiF"
+                . "20gPRdlIiVgwSQHMMclJOc10DIoUD0GIFAxI/8Hr70iF/0wPROdMiWA4SYuJiAAAAEiFyXQFSIkB6wdJiYGAAAAASYmBiAAA"
+                . "AE0BeXBJ/4GQAAAASYN5eAB1GkGLUUhJi0lARTHARTHJ/1UoSYnpSJhIiUV4SInxSIPEKFtdX15BXEFdQV5BX0n/YSAAAAAA"
+                . "QVdBVkFVQVRWV1VTSIPsOEyJw0iJzkiLvCSgAAAARYnNQYnW/xFJifKJwEg5RlB1KEyJbCQguQEAAABMifJJidhJiflB/1Iw"
+                . "SIPEOFtdX15BXEFdQV5BX8NJjUpYSIlMJDBMidZB/1IYRTHkSIXbdAxCgDwjAE2NZCQBdfRIhf9JifF0DjHtgDwvAEiNbQF1"
+                . "9usCMe1Igf0AAP8AD4f+AAAASYH8AAD/AA+H8QAAAEmDeWgAD4TmAAAATY08LEmDx0BJi0FwTAH4SD0AAP8AD4fLAAAASYtJ"
+                . "ODHSTYn4/1YISYnxSIXAD4SzAAAASIMgAEyJeAhIx0AQAQAAAEmLSWhIiUgYTIlwIEyJaChIicFIg8FAMdJJOdR0DkSKBBNE"
+                . "iEQQQEj/wuvtSIXbSA9F2UiJWDBJAcwxyUg5zXQMihQPQYgUDEj/wevvSIX/TA9E50yJYDhJi4mIAAAASIXJdAVIiQHrB0mJ"
+                . "gYAAAABJiYGIAAAATQF5cEn/gZAAAABJg3l4AHUaQYtRSEmLSUBFMcBFMcn/VihJifFImEiJRnhIi0wkMEiDxDhbXV9eQVxB"
+                . "XUFeQV9J/2EgAAAAAAAAAEFWVldTSIPsKEyJxkiJ10iNWVhJic5IidlB/1YYTInwSYl0/mBIidlIg8QoW19eQV5I/2AgAAAA"
+                . "AAAAAAAAAABWV1NIg+wgSInOSI15WEiJ+f9WGEiLnpAAAABIifn/ViBIidhIg8QgW19ewwAAAABBV0FWQVRWV1NIg+woSInT"
+                . "SInOSI15WEiDOwB0bEiJ+f9WGEyLtoAAAABNhfZ0VEmLBkiJhoAAAABIhcB1DUiDpogAAAAASINmeABI/46QAAAASP8LSYtG"
+                . "CEgpRnBJi0YQTYt+GEyLZMZgSIn5/1YgTTnndBdIi044MdJNifD/VhDrlEiJ+f9WIEUx9kyJ8EiDxChbX15BXEFeQV/DAAAA"
+                . "SYnQSItBEEiLSTgx0kj/4A=="}
+        } else {
+            return {notify: 0, logmsg: 368, change: 736, count: 784, pop: 816, release: 944,
+                data: "VVNXVoPsDItcJCyLbCQoi3QkIP8WifE7Rih1FWoAU1X/dCQwagD/URiDxCDpLwEAAI1BLIlEJAhQ/1EMMfa/AAAAAIXtdAwx"
+                . "/4B8PQAAjX8BdfaF23QLMfaAPDMAjXYBdfeB/gAAAAGLVCQgD4fkAAAAgf8AAAABD4fYAAAAg3owAA+EzgAAAI0MN4PBIItC"
+                . "OAHIPQAAAAEPh7gAAABRagD/chyLRCQsiUwkEP9QBI0MN4PBIItUJCCFwA+ElQAAAIMgAIlIBINgCACLSjCJSAyLTCQkiUgQ"
+                . "g2AUAInBg8EgiQwkMdI513QLikwVAIhMECBC6/GF7YsMJA9F6YloGAHPMck5znQJihQLiBQPQevzhdsPRPuJeByLVCQgi0pE"
+                . "hcl0BIkB6wOJQkCJQkSLRCQEAUI4/0JIg3o8AHUYagBqAP9yJP9yIItEJDD/UBSLVCQgiUI8/3QkCP9SEIPEDF5fW13DAAAA"
+                . "AAAAAAAAAABVU1dWg+wMi1wkMItsJCiLdCQg/xaJ8TtGKHUX/3QkLFNV/3QkMGoB/1EYg8Qg6TUBAACNQSyJRCQIUP9RDDH2"
+                . "vwAAAACF7XQMMf+AfD0AAI1/AXX2hdt0CzH2gDwzAI12AXX3gf4AAP8Ai1QkIA+H6gAAAIH/AAD/AA+H3gAAAIN6NAAPhNQA"
+                . "AACNDDeDwSCLQjgByD0AAP8AD4e+AAAAUWoA/3Ici0QkLIlMJBD/UASNDDeDwSCLVCQghcAPhJsAAACDIACJSATHQAgBAAAA"
+                . "i0o0iUgMi0wkJIlIEItMJCyJSBSJwYPBIIkMJDHSOdd0C4pMFQCITBAgQuvxhe2LDCQPRemJaBgBzzHJOc50CYoUC4gUD0Hr"
+                . "84XbD0T7iXgci1QkIItKRIXJdASJAesDiUJAiUJEi0QkBAFCOP9CSIN6PAB1GGoAagD/ciT/ciCLRCQw/1AUi1QkIIlCPP90"
+                . "JAj/UhCDxAxeX1tdwwAAAFVTV1aLdCQci3wkGItcJBSNayxV/1MMiXS7MFX/UxBeX1tdwwAAAAAAAAAAAAAAAFNXVot8JBCN"
+                . "XyxT/1cMi3dIU/9XEInwXl9bwwAAAAAAVVNXVlCLXCQcMf+DOwB0YYtsJBiNRSxQ/1UMi3VAhfZ0RIsGiUVAhcB1CINlRACD"
+                . "ZTwA/01Iid//C4tGBClFOItGCItODIkMJItchTCNRSxQ/1UQORwkdBZWagD/dRz/VQiJ++ujjUUsUP9VEOsCifeJ+IPEBF5f"
+                . "W13DAAAAAACLRCQE/3QkCGoA/3Ac/1AIww=="}
+        }
+        ; END generated callbacks
     }
 }

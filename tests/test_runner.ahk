@@ -36,15 +36,18 @@ class TestRunner {
                     result.passed := true
                 } catch Error as err {
                     result.error := err.Message
-                    if err.File != ""
+                    if err.File != "" {
                         result.error .= Format(" ({}:{})", err.File, err.Line)
+                    }
+                    result.error .= "`nStack:`n" . err.Stack
                 } finally {
                     if instance.HasMethod("End") {
                         try instance.End()
                         catch Error as err {
                             if result.passed {
                                 result.passed := false
-                                result.error := "End(): " err.Message
+                                result.error := "End(): " . err.Message . " (" . err.File . ":" . err.Line . ")"
+                                    . "`nStack:`n" . err.Stack
                             }
                         }
                     }
